@@ -5,15 +5,24 @@ description: Essentials for driving Jujutsu (jj) version control non-interactive
 
 # Jujutsu (jj) essentials
 
-Condensed from `references/jj-reference.md` (jj v0.46.0), the full reference. Read it for: revsets,
+Condensed from `references/jj-reference.md` (jj v0.47.1), the full reference. Read it for: revsets,
 change-vs-commit IDs, `GIT_DIR`/work-tree env for colocated repos, reftable migration, anonymous
 branches, history reorganising (`squash --into`, `absorb`, split), conflict resolution, tags,
 stacked PRs, keeping a PR current with main.
 
 ## Detecting jj vs plain git
 
-`jj --ignore-working-copy root` (no snapshot). Success: jj repo, probably colocated (`.jj` + real
-`.git`) — use jj, not mutating `git`. Failure: plain git.
+`jj --ignore-working-copy root` (no snapshot). Success: jj repo, colocated (`.jj` + real `.git`)
+unless shown otherwise — use jj, not mutating `git`. Failure: plain git.
+
+## Colocation is the norm
+
+A jj repo means a colocated repo: `.jj` and a real `.git` share one working tree, which is what
+`jj git init` and `jj git clone` make. Nearly every jj repo is colocated; any other layout is
+highly unusual. Assume colocation, and create it — in scripts, test fixtures and docs alike. A
+non-colocated repo (git store hidden in `.jj/repo/store/git`, invisible to git,
+`gh`, gix and IDEs) is made only when the user asks for one, with `--no-colocate`, and is named as
+non-colocated wherever it appears.
 
 ## Mental model
 
