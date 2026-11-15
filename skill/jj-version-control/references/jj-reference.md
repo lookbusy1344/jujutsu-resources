@@ -478,6 +478,10 @@ jj bookmark untrack <name>@<remote>
 `set` and `move` refuse backward/sideways moves without `-B`/`--allow-backwards`. Resolving a
 *conflicted* bookmark is the exception: `jj bookmark set name -r <rev>` accepts any side.
 
+Move a bookmark with `set` or `move`. Never delete and re-create it to move it: the delete queues a
+remote deletion, and the re-create skips the backward/sideways check. Use `delete` only to remove
+the bookmark for good.
+
 Typical flow: work on a stack, `jj bookmark set mybranch -r @-`, push.
 
 **Adopt a remote branch:** fetch makes untracked remote bookmarks visible without local ones. Track

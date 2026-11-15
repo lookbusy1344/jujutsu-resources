@@ -1,11 +1,15 @@
 #!/bin/bash
 # Check and compact the jj repository containing the current directory: verify
 # integrity, trim the op log to the last N days once an operation is older than
-# N + OP_PRUNE_GRACE_DAYS days, and garbage-collect. Changes
+# N + OP_PRUNE_GRACE_DAYS days, and garbage-collect. The prune rewrites every
+# later operation, so it waits until the expired operations are at least
+# MIN_PRUNE_PERCENT of the log, or until an operation is older than
+# N + MAX_PRUNE_DEFER_DAYS days. Changes
 # are confirmed unless --yes is supplied. The working copy is snapshotted to
 # report uncommitted changes in @, including under --dry-run, and again before
 # the first change. Git
-# progress output is suppressed.
+# progress output is suppressed. --info reports the op log and object store
+# without changing anything.
 
 set -uo pipefail
 
@@ -13,6 +17,9 @@ MIN_LOOSE_COUNT=50
 DEFAULT_OP_KEEP_DAYS=21
 MIN_OP_KEEP_DAYS=14
 OP_PRUNE_GRACE_DAYS=2
+MIN_PRUNE_PERCENT=5
+PERCENT_SCALE=100
+MAX_PRUNE_DEFER_DAYS=14
 SECONDS_PER_DAY=86400
 EXIT_USAGE=1
 EXIT_NOT_JJ=2
@@ -22,6 +29,7 @@ EXIT_MAINTENANCE=5
 FIND_EXPIRED_NON_MONOTONIC=2
 MULTIPLE_OP_HEADS_ERROR='resolved to more than one operation'
 NOT_COLOCATED='not counted (not colocated)'
+SNAPSHOT_OP_DESCRIPTION='snapshot working copy'
 
 # ui.color = "always" puts escapes in captured template output, which this
 # script parses.
@@ -32,17 +40,21 @@ jj() {
 assume_yes=0
 dry_run=0
 gc_requested=0
+info=0
 op_keep_days=$DEFAULT_OP_KEEP_DAYS
 
 usage() {
-  printf 'Usage: %s [-y | --yes] [--dry-run] [--gc] [--keep-days N]\n' "${0##*/}"
+  printf 'Usage: %s [-y | --yes] [--dry-run] [--gc] [--info] [--keep-days N]\n' "${0##*/}"
   printf '  -y, --yes      answer yes to every prompt\n'
   printf '  --dry-run      check and show the proposed work without changing the repo\n'
   printf '  --gc           offer GC whatever the loose-object count\n'
+  printf '  --info         report operations and objects, then exit without changes\n'
   printf '  --keep-days N  retain at least N days of op log (default %d, minimum %d);\n' \
     "$DEFAULT_OP_KEEP_DAYS" "$MIN_OP_KEEP_DAYS"
-  printf '                 prune only once an operation is %d days older than that\n' \
+  printf '                 prune only once an operation is %d days older than that,\n' \
     "$OP_PRUNE_GRACE_DAYS"
+  printf '                 and %d%% of the log has expired or one is %d days older\n' \
+    "$MIN_PRUNE_PERCENT" "$MAX_PRUNE_DEFER_DAYS"
 }
 
 error() {
@@ -80,6 +92,7 @@ while (( $# )); do
     -y|--yes)      assume_yes=1 ;;
     --dry-run)     dry_run=1 ;;
     --gc)          gc_requested=1 ;;
+    --info)        info=1 ;;
     --keep-days)   set_keep_days "${2-}"; shift ;;
     --keep-days=*) set_keep_days "${1#*=}" ;;
     -h|--help)     usage; exit 0 ;;
@@ -95,6 +108,15 @@ confirm() {
   read -r -p "$1 (y/n): " answer
   [[ "$answer" == [Yy]* ]]
 }
+
+# date_ymd EPOCH : prints EPOCH seconds as a local YYYY-MM-DD date. GNU date
+# reads `-r ARG` as a reference file and takes `-d @EPOCH`; BSD date takes
+# `-r EPOCH` and rejects --version.
+if date --version >/dev/null 2>&1; then
+  date_ymd() { date -d "@$1" +%F; }
+else
+  date_ymd() { date -r "$1" +%F; }
+fi
 
 count_rows() {
   awk 'NF { n++ } END { print n + 0 }'
@@ -139,6 +161,12 @@ count_ops_through() {
     count_rows
 }
 
+# Prints the start epoch seconds of the oldest operation below the current one,
+# or nothing when there is none. Reads op_age_rows on stdin.
+oldest_prunable_start() {
+  awk -F '\t' 'NR > 1 && (o == "" || $2 < o) { o = $2 } END { if (o != "") print o }'
+}
+
 # Prints jj's short form of operation id $1.
 short_op_id() {
   jj --at-op "$1" op log --limit 1 --no-graph --ignore-working-copy -T 'id.short()'
@@ -149,6 +177,68 @@ loose_objects() {
   git count-objects -v |
     awk '/^count:/ { c = $2 } /^size:/ { s = $2 }
       END { if (c == "" || s == "") exit 1; print c " (" s " KiB)" }'
+}
+
+# Prints "<packed count> in <pack count> packs (<pack size> KiB)".
+packed_objects() {
+  git count-objects -v |
+    awk '/^in-pack:/ { c = $2 } /^packs:/ { p = $2 } /^size-pack:/ { s = $2 }
+      END { if (c == "" || p == "" || s == "") exit 1; print c " in " p " packs (" s " KiB)" }'
+}
+
+# Prints "<start epoch seconds>\t<first description line>" per operation.
+op_info_rows() {
+  jj --at-op @ op log --no-graph --ignore-working-copy \
+    -T 'if(!root, time.start().format("%s") ++ "\t" ++ description.first_line() ++ "\n")'
+}
+
+# The --info report. Every read uses --ignore-working-copy, so it takes no
+# snapshot and changes nothing.
+print_info() {
+  printf 'Repository: %s\n' "$repo_root"
+  if (( unmerged_ops )); then
+    printf 'Operations: unknown (unmerged concurrent operations)\n'
+  else
+    local rows now total snapshots expired oldest
+    rows=$(op_info_rows) || die "$EXIT_DAMAGED" "jj operation-log scan failed: $repo_root"
+    now=$(date +%s)
+    read -r total snapshots expired oldest < <(
+      awk -F '\t' -v cutoff=$(( now - op_keep_days * SECONDS_PER_DAY )) \
+        -v snapshot="$SNAPSHOT_OP_DESCRIPTION" '
+        NF {
+          n++
+          if ($2 == snapshot) s++
+          if ($1 < cutoff) e++
+          if (o == "" || $1 < o) o = $1
+        }
+        END { print n + 0, s + 0, e + 0, o }' <<<"$rows")
+    printf 'Operations: %d\n' "$total"
+    printf 'Snapshot operations: %d\n' "$snapshots"
+    printf 'Older than %d days: %d\n' "$op_keep_days" "$expired"
+    local oldest_date forced_date
+    oldest_date=$(date_ymd "$oldest") || die "$EXIT_DAMAGED" "Could not format date $oldest"
+    forced_date=$(date_ymd $(( oldest + (op_keep_days + MAX_PRUNE_DEFER_DAYS) * SECONDS_PER_DAY ))) ||
+      die "$EXIT_DAMAGED" "Could not format the forced prune date"
+    printf 'Oldest operation: %d days ago (%s)\n' \
+      $(( (now - oldest) / SECONDS_PER_DAY )) "$oldest_date"
+    # jj cannot abandon the current operation, so a lone one has nothing to prune.
+    if (( total > 1 )); then
+      printf 'Prune threshold: %d operations (%d%% of %d); forced from %s\n' \
+        $(( (total * MIN_PRUNE_PERCENT + PERCENT_SCALE - 1) / PERCENT_SCALE )) "$MIN_PRUNE_PERCENT" "$total" \
+        "$forced_date"
+    else
+      printf 'Prune threshold: nothing to prune\n'
+    fi
+  fi
+  if (( colocated )); then
+    local loose packed
+    loose=$(loose_objects) || die "$EXIT_DAMAGED" "git count-objects failed: $repo_root"
+    packed=$(packed_objects) || die "$EXIT_DAMAGED" "git count-objects failed: $repo_root"
+    printf 'Loose objects: %s\n' "$loose"
+    printf 'Packed objects: %s\n' "$packed"
+  else
+    printf 'Objects: %s\n' "$NOT_COLOCATED"
+  fi
 }
 
 # Succeeds when a jj process has a working directory or an open file inside the
@@ -187,6 +277,11 @@ if ! load_error=$(jj --ignore-working-copy --at-op @ op log --limit 1 --no-graph
   unmerged_ops=1
 fi
 
+colocated=0
+[[ -d "$repo_root/.git" ]] && colocated=1
+
+(( info )) && { print_info; exit 0; }
+
 # jj has no fsck: op_age_rows walks every operation instead. A damaged repo
 # stops the script before the prune and GC delete objects a repair may need.
 damaged=0
@@ -205,8 +300,6 @@ fi
 # loose-object count gates the GC prompt. A non-colocated repo has no cheap
 # count, so GC is always offered. --no-dangling hides jj's hidden commits,
 # which only the op log reaches.
-colocated=0
-[[ -d "$repo_root/.git" ]] && colocated=1
 many_loose=1
 loose_summary=$NOT_COLOCATED
 if (( colocated )); then
@@ -277,6 +370,22 @@ else
   esac
 fi
 
+# Abandoning rewrites every operation after the boundary, so its cost follows
+# the log size. A small share of expired operations waits for more to age out,
+# up to the deferral limit.
+expired_count=0
+defer_note=
+if [[ -n "$expired_head" ]]; then
+  expired_count=$(count_ops_through "$expired_head") ||
+    die "$EXIT_DAMAGED" "Could not count operations selected by ..$expired_head"
+  force_before=$(( cutoff - MAX_PRUNE_DEFER_DAYS * SECONDS_PER_DAY ))
+  oldest=$(oldest_prunable_start <<<"$age_rows")
+  if (( expired_count * PERCENT_SCALE < op_count * MIN_PRUNE_PERCENT && oldest >= force_before )); then
+    defer_note="Op-log prune deferred: $expired_count of $op_count operations expired, under $MIN_PRUNE_PERCENT%"
+    expired_head=
+  fi
+fi
+
 # A clean repo with no work to offer reports only its path.
 if [[ -z "$expired_head" && -z "$skip_reason" ]] && (( ! gc_requested && ! many_loose )); then
   print_repo
@@ -285,11 +394,9 @@ fi
 
 print_summary
 [[ -n "$skip_reason" ]] && printf '%s\n' "$skip_reason"
+[[ -n "$defer_note" ]] && printf '%s\n' "$defer_note"
 
-expired_count=0
 if [[ -n "$expired_head" ]]; then
-  expired_count=$(count_ops_through "$expired_head") ||
-    die "$EXIT_DAMAGED" "Could not count operations selected by ..$expired_head"
   printf 'Proposed removal: %s operations\n' "$expired_count"
   boundary=$(short_op_id "$expired_head") ||
     die "$EXIT_DAMAGED" "Could not read operation $expired_head"

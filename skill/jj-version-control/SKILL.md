@@ -144,6 +144,10 @@ jj bookmark delete <name>            # pushed as a remote deletion
 
 `set`/`move` refuse backward/sideways moves without `-B`/`--allow-backwards`.
 
+Move a bookmark with `jj bookmark set` (or `move`). Never delete and re-create it to move it: the
+delete queues a remote deletion, and the re-create skips the backward/sideways check. Use `delete`
+only to remove the bookmark for good.
+
 ### Bookmark divergence (`name@git`, `name@origin`)
 
 Colocated bookmarks have three positions: jj, the git-ref mirror `name@git`, and each
