@@ -1,6 +1,6 @@
 # Jujutsu (jj) — Reference for Agents and Humans
 
-**Validated:** 2026-10-08 · **jj version:** v0.46.0 · docs: `jj-vcs.dev/latest`
+**Validated:** 2026-12-05 · **jj version:** v0.48.0 · docs: `jj-vcs.dev/latest`
 
 A guide to driving `jj` non-interactively. Written for agents; useful to anyone scripting or
 learning jj. Assumes git familiarity.
@@ -12,14 +12,13 @@ other Git-aware tools see the repository.
 
 1. **Colocated Git repo (default)** — `.jj` and a real `.git` live side by side over one working
    tree. jj imports/exports git state on every command, so `git`, `gh`, IDEs, and CI all see a
-   normal git repo. As of v0.45 this is what `jj git init` and `jj git clone` produce with no
-   flags.
+   normal git repo. `jj git init` and `jj git clone` produce this with no flags.
 2. **Non-colocated Git repo** — only `.jj` at the root; the git store is hidden inside
    `.jj/repo/store/git`. Same Git backend (push/fetch work identically), but external git tools
    can't see it without being pointed at it. Opt in with `--no-colocate`, or set
    `git.colocate = false` in config.
 
-jj also has internal/experimental non-Git commit backends, but v0.45 has no general-purpose
+jj also has internal/experimental non-Git commit backends, but no general-purpose
 `jj init` command for creating a native repository. `jj git init` is the supported initializer;
 native storage is not a third practical setup choice for normal CLI workflows.
 
@@ -111,7 +110,8 @@ changes the working-copy revision. Capture the full change ID when a durable ide
   edits, not every turn. Pass `--ignore-working-copy` to history and operation reads (`log`,
   `show <committed-rev>`, `op log`, `evolog`, `bookmark list`); they then reflect the last
   snapshot. Do not use it with `st` or `diff` of `@` (they hide unsaved edits) or with mutating
-  commands (the working copy goes stale).
+  commands: the working copy goes stale, and a colocated repo skips the export, so git refs and
+  `HEAD` lag until the next snapshot. `--at-op` skips the export too.
 - Detect a jj repo with `jj --ignore-working-copy root`; it does not snapshot.
 - Never issue jj commands in parallel tool calls. Concurrent snapshots each rewrite `@` and leave a
   divergent change. Subagents sharing the checkout use `--ignore-working-copy` only. Background
@@ -237,7 +237,7 @@ than applying this cleanup mechanically. Abandoning a change and creating a repl
 produces a new change ID; stability applies to the rewrite lineage of the original change, not to
 equivalent content recreated later.
 
-### `jj converge` — automated divergence resolution (v0.45)
+### `jj converge` — automated divergence resolution
 
 `jj converge` replaces the divergent commits of a change with one new commit, rebases their
 descendants onto it, and repoints local bookmarks. It groups the revisions matched by `--revision`
@@ -253,7 +253,8 @@ jj converge --no-interactive      # warn and abort instead of prompting when heu
 Heuristics pick the tree, description, parents, and author. When they are inconclusive — differing
 descriptions is the common trigger — jj prompts; `--no-interactive` prints a warning and exits
 non-zero instead, so it is the form for scripts. Give the sides a matching description first if you
-want an unattended run to succeed. The solution may itself carry file conflicts. Review with
+want an unattended run to succeed. The prompt takes a change ID prefix; EOF exits with an error.
+The solution may itself carry file conflicts. Review with
 `jj op show -p`, inspect lineage with `jj evolog`, and `jj undo` if unsatisfied.
 
 `converge` only touches revisions inside the revset: if other visible commits share the change ID
@@ -304,7 +305,7 @@ local commit merely to imitate Git's current-branch model.
 ## Setup
 
 ```bash
-jj git init                 # new repo in cwd — COLOCATED by default (v0.45): .jj + real .git
+jj git init                 # new repo in cwd — COLOCATED by default: .jj + real .git
 jj git init --no-colocate   # jj-only: git store hidden in .jj, no top-level .git
 jj git clone <url> [dir]    # clone a git remote — also colocated by default
 jj git clone --no-colocate <url>
@@ -313,15 +314,14 @@ jj config set --user user.name "Name"
 jj config set --user user.email "me@example.com"
 ```
 
-`--colocate` is a no-op in v0.45 (the help says "This is the default"). Flip it globally with
-`git.colocate = false`.
+`--colocate` is the default; it matters only to override `git.colocate = false`, which flips the
+default globally.
 
-### Git reftable incompatibility (v0.45)
+### Git reftable incompatibility
 
-jj v0.45 does not import refs from an existing Git repository whose ref storage is `reftable`.
-Confirmed failure signature: `jj git init --colocate` reports success, but imports no bookmarks;
-`@` is based on `root()` and `jj st` reports every checked-out file as added. The Git commits and
-refs remain in `.git`, but jj cannot see the reftable refs.
+jj cannot read a Git repository whose ref storage is `reftable`. `jj git init` fails with
+`This reference uses an unsupported storage backend, such as reftable`; importing `HEAD` from such
+a repository fails the same way.
 
 Use Git's `files` ref backend for a repository that jj will adopt:
 
@@ -333,9 +333,7 @@ jj git init --colocate
 ```
 
 `git rev-parse --show-ref-format` reports the repository's effective ref backend regardless of
-where Git configuration is defined. If jj was already initialized against reftable, move that
-newly-created `.jj` aside, migrate or re-clone, then initialize jj again; do not mistake the
-root-based all-files-added change for imported history.
+where Git configuration is defined.
 
 **Identity gotcha:** setting `user.name`/`user.email` only affects *future* commits — it won't
 rewrite the author of the working-copy commit that already exists. Set identity before your first
@@ -383,6 +381,7 @@ jj show <rev>               # description + diff of one revision
 jj diff [-r <rev>]          # diff of a revision (default @); --git, --stat, -s summary
 jj diff --from A --to B
 jj interdiff --from A --to B # compare the patch introduced by A with the patch introduced by B
+                            # (a side naming several revisions is squashed into one first)
 jj evolog [-r <rev>]        # how THIS change evolved over rewrites (jj-specific; was `jj obslog`)
 jj evolog -p -r <rev>       # show the patch between each successive version of the change
 jj op log                   # operation history (the global undo timeline)
@@ -405,7 +404,7 @@ jj has three log commands answering three different questions:
   `<change>/2`, … (steps back), most are `(hidden)`, and each names the operation that produced it —
   the bridge back to `jj op log`.
 
-`jj obslog` is the former name of `jj evolog`, still aliased in v0.45.
+`jj obslog` is the former name of `jj evolog`, still aliased.
 
 ## Making changes
 
@@ -544,7 +543,7 @@ right ancestor commit automatically. It only moves hunks it can attribute to a s
 is left in `@` for a manual `jj squash --into`.
 
 `--onto`/`-o` is the current spelling for a new parent. The older `--destination`/`-d` spelling
-remains an accepted alias in v0.45. `--insert-after`/`-A` and `--insert-before`/`-B` express graph
+remains an accepted alias. `--insert-after`/`-A` and `--insert-before`/`-B` express graph
 placement and are available on `new`, `rebase`, `duplicate`, and `split` (and experimentally on
 `squash`).
 
@@ -631,7 +630,7 @@ jj rebase -s 'roots(trunk()..integration)' -o trunk()
 ```
 
 Here `integration` is a bookmark or change ID naming the integration tip. Old tutorials may show
-`all:roots(...)`; the `all:` prefix is invalid in v0.45.
+`all:roots(...)`; the `all:` prefix is invalid.
 
 ## Bookmarks (jj's named branches)
 
@@ -651,9 +650,13 @@ jj bookmark track <name>@<remote>      # track a remote bookmark
 jj bookmark untrack <name>@<remote>    # stop merging its remote movement into the local bookmark
 ```
 
-Both `set` and `move` refuse a backward or sideways move without `-B`/`--allow-backwards`; only
-forward moves (to a descendant) pass by default. Resolving a *conflicted* bookmark is the
-exception: `jj bookmark set name -r <rev>` accepts any side without `-B`.
+`set` and `move` move a bookmark backwards or sideways without refusing, and print
+`Warning: Moving bookmarks backwards or sideways: <name>`. Treat that warning as a wrong target
+unless the move was meant. `-B`/`--allow-backwards` is a deprecated no-op; leave it out.
+`jj bookmark set name -r <rev>` also resolves a *conflicted* bookmark to any side.
+
+Move a bookmark with `set` or `move`. Never delete and re-create it to move it: the delete queues
+a remote deletion. Use `delete` only to remove the bookmark for good.
 
 Typical flow: work on a stack, then `jj bookmark set mybranch -r @-` before pushing.
 
@@ -676,7 +679,7 @@ remote ref should disappear; use `forget` when only local bookkeeping should dis
 
 ## Tags
 
-jj v0.45 can create and move lightweight Git-compatible tags. Tags make their ancestors immutable
+jj can create and move lightweight Git-compatible tags. Tags make their ancestors immutable
 by default; moving an existing tag itself requires `--allow-move`.
 
 ```bash
@@ -713,6 +716,10 @@ jj git remote remove <name>      # also forget that remote's bookmarks
 jj git import / jj git export   # sync .jj <-> .git manually (rarely needed; auto in colocated)
 ```
 
+In a non-colocated repo, `jj git fetch` and `jj git push` do not update Git's remote-tracking
+refs, and `jj undo` after `jj git import` is not reflected in Git. Run `jj git export` before Git
+tools read the store.
+
 Git remotes receive named refs: bookmarks and tags. An anonymous change therefore needs a bookmark,
 but `jj git push -c <rev>` or `--named <name>=<rev>` can create one as part of the push.
 Sideways/backward updates use force-with-lease-style safety automatically: jj updates the remote
@@ -720,7 +727,7 @@ only if its current ref still matches the last fetched state. Fetch and resolve 
 of bypassing that protection when the remote moved independently.
 
 The push remote is selected by `--remote`, `git.push`, or jj's remote-name fallback; it is not
-inferred separately from each tracked bookmark. One push can target several remotes (v0.46):
+inferred separately from each tracked bookmark. One push can target several remotes:
 repeat `--remote` (it also takes string patterns), or set `git.push` to a pattern or an array of
 patterns. `revsets.git-push` sets the default revisions a bare `jj git push` considers.
 
@@ -830,6 +837,10 @@ Always dry-run a broad revset first: upload may rewrite commits to add missing t
 push them. Subsequent rewrites of the same jj changes produce new Gerrit patch sets because the
 stable trailer continues to identify the Gerrit review.
 
+`jj gerrit upload` sends every ancestor of the given revisions that is not yet on the remote. It
+fails if any of those is immutable, because it cannot add a `Change-Id` trailer to it.
+`revsets.git-sign-on-push` also applies to the uploaded commits.
+
 ## Merging
 
 There is no `jj merge` command (removed in 0.14). A merge is a commit with more than one parent, so
@@ -859,6 +870,7 @@ jj resolve --list -r <rev>      # list conflicts in another revision
 jj resolve                      # launch merge tool for conflicts in @
 jj resolve <path>               # resolve one file
 jj resolve --tool <tool> <path> # choose the merge tool for this invocation
+jj resolve --tool :editor <path> # markers in $EDITOR; handles conflicts with more than two sides
 ```
 
 Or edit the conflict markers in the file directly and save — jj detects resolution on the next
@@ -982,8 +994,9 @@ This is the safety net. Almost anything is reversible. Prefer `jj undo` over try
 reconstruct state.
 
 `jj undo` has no operation-ID argument. Repeated `undo`/`redo` behaves like an editor's
-undo stack. Since v0.46 `undo`/`redo` refuse an operation performed in another workspace; pass
-`--allow-cross-workspace`, or use `jj op revert <op-id>` on that operation. Use `jj op revert <op-id>` to apply the inverse of a particular earlier operation
+undo stack. `undo`/`redo` refuse an operation performed in another workspace; pass
+`--allow-cross-workspace`, or use `jj op revert <op-id>` on that operation. `jj workspace add`
+records its operation in the workspace that ran it, so `undo` there works. Use `jj op revert <op-id>` to apply the inverse of a particular earlier operation
 while retaining later work. `jj op restore <op-id>` creates a new operation whose repository
 state matches the selected point; it does **not** delete the intervening operation history.
 
@@ -1093,8 +1106,8 @@ none of them a revset filter — and `jj op abandon`'s range argument only
 understands operation-graph symbols — op-ID hex prefixes, `@`, `@-`, `..` ranges — not commit-revset
 date predicates. `before("1 day ago")` is **not** valid here; it belongs to the commit-revset
 language, and passing it to `op abandon` fails with `Error: Operation ID "before(...)" is not a
-valid hexadecimal prefix`. `jj util gc --expire` itself only accepts the literal string `"now"` in
-0.45 — arbitrary timestamps aren't supported yet.
+valid hexadecimal prefix`. `jj util gc --expire` itself only accepts the literal string `"now"`;
+arbitrary timestamps are not supported.
 
 ### Wiping the operation log — the reflog-expire equivalent
 
@@ -1152,7 +1165,7 @@ jj util config-schema     # emits the JSON schema (draft-04) for jj's TOML confi
                           # feed it to a validator or editor for config linting/completion.
 jj util exec -- <cmd> ... # run an external command via jj — the basis for multi-command
                           # aliases (wrap in `sh -c` to chain jj commands; see [aliases] config).
-jj util diff <a> <b>      # diff two files on disk with jj's diff formats (v0.46)
+jj util diff <a> <b>      # diff two files on disk with jj's diff formats
 jj util completion <shell>   # shell-completion script
 jj util install-man-pages <dir>
 jj util markdown-help     # full CLI help as Markdown
@@ -1333,7 +1346,7 @@ the conflicts themselves. The result is the minimal connected sub-DAG containing
 the conflicts, which is where resolution starts. The same shape — `roots(ancestors(P))::P` — gives
 the introducing-to-current span for any predicate `P`.
 
-**Three forms that read naturally but are not valid revsets in v0.45:**
+**Three forms that read naturally but are not valid revsets:**
 
 - `local_bookmarks()` — no such function. `bookmarks()` already returns *local* bookmark targets;
   the remote counterparts are `remote_bookmarks()`, `tracked_remote_bookmarks()`, and
@@ -1343,7 +1356,7 @@ the introducing-to-current span for any predicate `P`.
 - `obslog(@)` — there is no `obslog` (or `evolog`) revset function. A change's evolution, including
   its hidden earlier commit versions, is the **`jj evolog -r @`** command. It cannot be a `jj log`
   revset because those range only over *visible* commits, and superseded versions are hidden — see
-  *Three different logs* above. `jj obslog` remains a command alias for `jj evolog` in v0.45.
+  *Three different logs* above. `jj obslog` remains a command alias for `jj evolog`.
 
 ## Config
 
@@ -1360,8 +1373,8 @@ jj config path --user
 jj config set --file ~/.config/jj/conf.d/aliases.toml ui.editor nvim  # target one exact file
 ```
 
-`config {set,edit,unset}` require a target: `--user`, `--repo`, `--workspace`, or `--file <PATH>`
-(v0.45). `--user` writes the *first* loaded user file — `~/.config/jj/config.toml`, or the first
+`config {set,edit,unset}` require a target: `--user`, `--repo`, `--workspace`, or `--file <PATH>`.
+`--user` writes the *first* loaded user file — `~/.config/jj/config.toml`, or the first
 entry in a `conf.d/` directory — without prompting. When several user files exist and you need a
 specific one (a `conf.d/` fragment, a file loaded via `--config-file`), name it with `--file`
 instead; the path must be a location jj already recognizes.
@@ -1416,8 +1429,7 @@ you the shell operators. Points to watch:
 - **Exit status.** `&&` short-circuits, so a failed `bookmark set` aborts before the push and
   the alias exits non-zero — safe to chain in scripts.
 
-Disable an alias, built-in or from an earlier config layer, with `aliases.<name>.enabled = false`
-(v0.46).
+Disable an alias, built-in or from an earlier config layer, with `aliases.<name>.enabled = false`.
 
 ## Fsmonitor (watchman)
 
@@ -1591,12 +1603,11 @@ Rules that matter for agents:
 - **Completed changes made by raw `git`** can be imported by the next jj command. Mutating Git
   often requires first attaching Git's detached `HEAD` to a branch, and may produce bookmark
   conflicts or divergent changes. If interleaved state looks stale, inspect it before forcing
-  `jj git import`. In a **non-colocated** repo, `jj git import` no longer imports the commit at a
-  detached Git `HEAD` (v0.45); attach `HEAD` to a branch first if that commit must come across.
+  `jj git import`. In a **non-colocated** repo, `jj git import` does not import the commit at a
+  detached Git `HEAD`; attach `HEAD` to a branch first if that commit must come across.
   Colocated repos are unaffected — they track Git `HEAD` continuously.
-- **Git HEAD is tracked per workspace** internally (v0.45), so each jj workspace in a colocated repo
-  can hold its own Git `HEAD`. Existing repos migrate on first use with no action needed. Since
-  v0.46 each colocated workspace is also a Git worktree (see [Workspaces](#workspaces-multiple-working-copies)).
+- **Git HEAD is tracked per workspace**: each colocated workspace is also a Git worktree with its
+  own `HEAD` (see [Workspaces](#workspaces-multiple-working-copies)).
 - **Don't run `git` and `jj` concurrently** against the same repo — imports/exports race.
   Sequence them.
 - **`gh` works directly** in a colocated repo (it reads `.git`). In a *non*-colocated repo:
@@ -1638,8 +1649,10 @@ parsing text: `jj log -r 'conflicts()'`, `jj log -r '@ & empty()'`, or
   ```
 
   Descendants of private commits cannot be pushed either, because pushing them would also require
-  pushing the private ancestor. Commits already present on the remote and immutable commits are
-  excluded from the private set.
+  pushing the private ancestor. The checks cover every commit the push sends, immutable ones
+  included; commits already on the remote are skipped.
+- **Confirmation:** `git.confirm-before-push` is `never` (default), `always`, or `on-multiple`.
+  Without a terminal the prompt reads `n` and the push aborts with nothing changed.
 - **Divergent bookmarks:** after `jj git fetch`, a bookmark that moved both locally and on the
   remote shows as conflicted (`name??`). Resolve with `jj bookmark set name -r <rev>`.
 
@@ -1652,7 +1665,7 @@ There is no per-commit lock. Immutability is a **revset**: every commit in `::im
 prevents them. Building on top is always allowed — `jj new <immutable>` works; only rewriting the
 commit itself is blocked.
 
-You control it by redefining the alias. The v0.45 default:
+You control it by redefining the alias. The default:
 
 ```toml
 [revset-aliases]
@@ -1701,6 +1714,8 @@ jj file track --include-ignored <path>  # force-track an ignored or oversized pa
 jj file list [fileset]          # list files in a revision (default @)
 jj file show <path>...          # print file contents at a revision (dirs recurse)
 jj file search --pattern <pat>  # grep across tracked files, prefixed by path
+                                 # binary files: `Binary file matches: <path>`;
+                                 # --binary-as-text / --skip-binary change that
 jj file annotate <path>         # blame: source change per line
 jj file chmod (normal|executable) <path>...  # set/clear exec bit — works cross-platform,
                                  # even on Windows and on conflicted files
@@ -1708,7 +1723,7 @@ jj file edit -r <rev> <path>    # edit one file in any revision via ui.editor; d
 jj file delete -r <rev> <fileset>...  # delete paths from a revision without touching @
 ```
 
-`file edit` and `file delete` (v0.46) rewrite the revision in place; `--restore-descendants` keeps
+`file edit` and `file delete` rewrite the revision in place; `--restore-descendants` keeps
 descendants' content rather than their diff. `file edit` creates the file if absent and
 materializes conflict markers if it is conflicted. Agents drive it with a scripted editor that
 receives the temp path as `$1`: `jj --config "ui.editor=['./write.sh']" file edit -r <rev> <path>`.
@@ -1821,8 +1836,9 @@ jj run -r 'trunk()..@' -j 4 -- cargo fmt
 ```
 
 Each process receives `JJ_CHANGE_ID`, `JJ_COMMIT_ID`, and `JJ_WORKSPACE_ROOT`. Successful rewrites
-are applied atomically after the run; by default a failed command prevents its changes from being
-saved. `--ignore-errors` continues and makes the overall command succeed, so do not use it when a
+are applied atomically after the run; a failed command's changes are not saved unless
+`--keep-changes` is given (useful with fixers such as pre-commit that exit non-zero after
+rewriting files). `--ignore-errors` continues and makes the overall command succeed, so do not use it when a
 failure must fail CI.
 
 ## Bisecting
@@ -1842,7 +1858,7 @@ bug that disappears and reappears invalidate binary-search results. When skipped
 `125`) leave the true first-bad revision ambiguous, jj says so rather than reporting a
 single commit with false confidence.
 
-Before bisecting, `jj bisect run` (v0.46) checks that the command tells the endpoints apart and
+Before bisecting, `jj bisect run` checks that the command tells the endpoints apart and
 that the range goes from bad to good. `--trust-endpoints` skips these checks.
 
 ## Workspaces (multiple working copies)
@@ -1852,7 +1868,8 @@ Each workspace has its **own independent `@`** working-copy commit, so agents ca
 different revisions in parallel without stashing or switching.
 
 ```bash
-jj workspace add ../feature-b            # new working copy in ../feature-b, its own @
+jj workspace add ../feature-b            # new working copy; @ on heads(::@ & immutable()), e.g. trunk
+jj workspace add -r @- ../feature-c      # @ on top of the current change
 jj workspace add --name build ../wc2 -r <rev>  # named, starting at a revision
 jj workspace add --no-colocate ../wc3    # no Git worktree
 jj workspace list                        # all workspaces + their @
@@ -1863,7 +1880,11 @@ jj workspace forget [<name>]             # unregister; leaves the dir, removes t
 jj workspace update-stale                # resync a workspace whose @ was rewritten elsewhere
 ```
 
-**Colocated workspaces (v0.46).** In a colocated repo with `git.colocate = true` (the default),
+Without `-r`, the new `@` sits on `revsets.workspace-add` (default `heads(::@ & immutable())`).
+`workspace add` fails when the current workspace has no working copy; set `revsets.workspace-add`
+to e.g. `coalesce(heads(::present(@) & immutable()), trunk())` to tolerate that.
+
+**Colocated workspaces.** In a colocated repo with `git.colocate = true` (the default),
 `workspace add` also creates a Git worktree: the new directory gets a `.git` file pointing at
 `<repo>/.git/worktrees/<name>`, so `git` and `gh` work there. This needs `git` ≥ 2.42.
 `jj git colocation status|enable|disable` works per workspace to toggle it later.
@@ -1871,8 +1892,7 @@ jj workspace update-stale                # resync a workspace whose @ was rewrit
 Notes:
 - All workspaces share history, bookmarks, and the operation log. Rewriting a commit in one can
   leave another's `@` **stale** → `jj workspace update-stale` there.
-- Cleanup: `jj workspace remove <name>`. It snapshots the target first, so it fails on a stale
-  workspace; run `jj workspace update-stale` there first.
+- Cleanup: `jj workspace remove <name>`. It also removes stale workspaces.
 - `jj undo`/`redo` refuse operations from another workspace (see
   [Undo / operation log](#undo--operation-log)).
 - There's no per-tree branch checkout to manage — each just points its `@` at a revision. jj's operation log integrates concurrent jj operations. Avoid
@@ -1934,6 +1954,10 @@ key = "~/.ssh/id_ed25519.pub"
 jj sign -r <revset>     # sign existing commits
 jj unsign -r <revset>   # remove signatures by rewriting the commits
 ```
+
+Sign at push time with `revsets.git-sign-on-push` (default `none()`), e.g. `"~signed() & mine()"`.
+Signing runs as its own operation before the push, so a failed push keeps the signatures.
+`git.sign-on-push` is deprecated; a `true` value migrates to `"~signed() & mine()"`.
 
 ## Recovering odd states
 

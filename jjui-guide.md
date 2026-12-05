@@ -500,7 +500,7 @@ From Details, select files and press `S` to limit the squash to those files.
 Hunk-level selection is not done in jjui itself: choosing `i` here (or in a Restore/Split
 confirmation) hands the terminal to jj's configured diff editor — by default the scm-record TUI,
 whose keys (`space` toggle, `c` confirm, `q` cancel) are listed in
-[`jj-reference.md`](jj-reference.md) under *Interactive tools*.
+[`jj-reference-full.md`](jj-reference-full.md) under *Interactive tools*.
 
 ### Revert
 

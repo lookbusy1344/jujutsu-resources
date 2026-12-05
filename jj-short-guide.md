@@ -1,6 +1,6 @@
 # Jujutsu crib sheet for Git users
 
-Tested with **jj 0.46.0** in a colocated repository (`.jj` and `.git`). Use `jj` for
+Tested with **jj 0.48.0** in a colocated repository (`.jj` and `.git`). Use `jj` for
 history-changing operations; colocation lets Git-aware tools see the same commits and refs.
 
 ## Start or adopt a repository
@@ -17,8 +17,8 @@ jj config set --user user.email "me@example.com"  # set identity before the firs
 
 The last command imports the existing Git commits and refs. Continue using `jj` for mutations.
 
-`config {set,edit,unset}` need a target — `--user`, `--repo`, `--workspace`, or `--file <PATH>`
-(0.45). `--user` writes the first loaded user file without prompting; use `--file` to hit a specific
+`config {set,edit,unset}` need a target — `--user`, `--repo`, `--workspace`, or `--file <PATH>`.
+`--user` writes the first loaded user file without prompting; use `--file` to hit a specific
 one (e.g. a `conf.d/` fragment) when several exist.
 
 In a colocated repo, the Git branch ref mirrors its jj bookmark, while detached Git `HEAD` tracks a
@@ -26,9 +26,8 @@ parent of `@`. After `jj edit feature`, Git tools may therefore show the tip's a
 as staged or unstaged. Run `jj new` when finished to put an empty `@` above the bookmarked tip and
 make Git look clean, without moving the bookmark. Never run mutating Git and jj commands concurrently.
 
-**jj 0.45.1 caveat:** before adopting an existing Git repository, ensure
-`git rev-parse --show-ref-format` prints `files`; jj cannot import `reftable` refs. See the
-reference guide for diagnosis and migration.
+Before adopting an existing Git repository, ensure `git rev-parse --show-ref-format` prints
+`files`; `jj git init` fails on `reftable` refs. See the reference guide for migration.
 
 ## The model
 
@@ -62,7 +61,7 @@ A **divergent change** has one change ID pointing at two visible commits, shown 
 renders each side with a change offset — `abc/0`, `abc/1` — and those work in revsets (`jj abandon
 'abc/1'`). Bare `abc` errors; jj hints you toward `abc/0`, `abc/1`, or `change_id(abc)` for both.
 
-`jj converge` (0.45) resolves divergence automatically: it synthesizes one replacement commit for a
+`jj converge` resolves divergence automatically: it synthesizes one replacement commit for a
 divergent change, rebases descendants, and moves bookmarks. Bare `jj converge` handles every mutable
 divergent change; `--no-interactive` aborts rather than prompting when its heuristics can't pick a
 description, tree, or parents (differing descriptions is the usual blocker). Prefer it over the
@@ -124,7 +123,7 @@ jj log -r 'roots(ancestors(conflicts()))::conflicts()'  # earliest conflicted an
 jj evolog -r @                     # how @ itself evolved across rewrites (was `jj obslog`)
 ```
 
-Three forms that look plausible but **do not parse** in 0.45:
+Three forms that look plausible but **do not parse**:
 
 - `local_bookmarks()` — not a function. `bookmarks()` already means *local* bookmarks; use
   `remote_bookmarks()` for remote-tracking ones. The two diverge when a bookmark is pushed then
@@ -276,8 +275,9 @@ jj edit feature
 ```
 
 Bookmarks do not advance merely because a child is created, but a bookmark attached to a
-rewritten change follows that change. List them with `jj bookmark list`. Moving a bookmark
-backward or sideways needs `-B`/`--allow-backwards`; resolving a conflicted bookmark does not.
+rewritten change follows that change. List them with `jj bookmark list`. `jj bookmark set`/`move`
+move a bookmark backward or sideways with a warning (`Moving bookmarks backwards or sideways`);
+treat it as a wrong target unless meant. `-B`/`--allow-backwards` is a deprecated no-op.
 
 `jj bookmark delete feature` removes the local bookmark and records deletion for tracked remotes;
 `jj bookmark forget feature` removes only the local name and leaves remotes untouched.
@@ -323,6 +323,7 @@ jj tag set v1.2.3 -r @-           # lightweight Git-compatible tag; ancestors be
 jj git push -t v1.2.3
 
 jj workspace add ../feature-b -r feature  # second working directory with its own @
+                                 # without -r, @ sits on heads(::@ & immutable())
 jj workspace list
 jj workspace remove feature-b    # snapshot, unregister, delete the directory and Git worktree
 jj workspace forget feature-b    # unregister only; leaves the directory on disk
@@ -333,6 +334,7 @@ commit. In a colocated repo each workspace is also a Git worktree, so `git` and 
 (`--no-colocate` skips this; needs git ≥ 2.42). Avoid editing the same change from two workspaces;
 if one becomes stale after another rewrites it, run `jj workspace update-stale` there. `jj undo`
 refuses an operation made in another workspace unless given `--allow-cross-workspace`.
+`jj workspace remove` also removes stale workspaces.
 
 ## Resolve conflicts
 
@@ -340,6 +342,7 @@ refuses an operation made in another workspace unless given `--allow-cross-works
 jj status                         # conflicted commits/paths are marked
 jj resolve --list                 # list conflicts in @
 jj resolve path                   # open the configured merge tool for one path
+jj resolve --tool :editor path    # markers in $EDITOR; handles more than two sides
 # Or replace the conflict-marked region in the file with the desired content, then:
 jj status                         # snapshot and verify that the conflict disappeared
 ```
@@ -379,8 +382,9 @@ jj new main@origin
 
 There is no `pull`: fetch, then rebase the local branch. GitHub requires named refs, so push a
 bookmark; `jj git push -c @-` creates an automatic bookmark when a specific name is unnecessary.
-Push rejects undescribed, conflicted, or configured-private commits. Rewritten bookmarks update
-with lease-style safety.
+Push rejects undescribed, conflicted, or configured-private commits, immutable ones included.
+Rewritten bookmarks update with lease-style safety. `git.confirm-before-push` (`always`,
+`on-multiple`) adds a prompt; without a terminal it reads `n` and the push aborts.
 
 ## Recovery and compatibility
 
