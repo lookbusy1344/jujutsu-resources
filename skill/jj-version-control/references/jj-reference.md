@@ -1,6 +1,6 @@
 # Jujutsu (jj) — Reference for Agents and Humans
 
-**Validated:** 2026-11-05 · **jj version:** v0.47.1 · docs: `jj-vcs.dev/latest`
+**Validated:** 2026-12-05 · **jj version:** v0.48.0 · docs: `jj-vcs.dev/latest`
 
 Guide to driving `jj` non-interactively. Assumes git familiarity.
 
@@ -77,7 +77,8 @@ jj git colocation disable     # move it behind .jj
   start of a task and once to review a batch of edits. Pass `--ignore-working-copy` to history and
   operation reads (`log`, `show <committed-rev>`, `op log`, `evolog`, `bookmark list`); they then
   reflect the last snapshot. Never use it with `st`/`diff` of `@` (hides unsaved edits) or with
-  mutating commands (working copy goes stale).
+  mutating commands: the working copy goes stale, and a colocated repo skips the export, so git
+  refs and `HEAD` lag until the next snapshot.
 - Detect a jj repo with `jj --ignore-working-copy root` (no snapshot).
 - Never issue jj commands in parallel tool calls: concurrent snapshots each rewrite `@` and leave a
   divergent change. Subagents sharing the checkout use `--ignore-working-copy` only. Background
@@ -211,9 +212,8 @@ jj config set --user user.email "me@example.com"
 
 ### Git reftable incompatibility
 
-jj does not import refs from a Git repo using `reftable` ref storage. Signature: `jj git init
---colocate` reports success but imports no bookmarks; `@` sits on `root()` and `jj st` shows every
-file as added. The refs stay in `.git`; jj cannot see them.
+jj cannot read a Git repo using `reftable` ref storage. `jj git init` fails with
+`This reference uses an unsupported storage backend, such as reftable`. Migrate or re-clone first.
 
 ```bash
 git rev-parse --show-ref-format             # prints files or reftable
@@ -222,8 +222,6 @@ git refs migrate --ref-format=files         # migrate an existing clone before j
 jj git init --colocate
 ```
 
-If jj was already initialized against reftable, move the new `.jj` aside, migrate or re-clone, then
-init again. Do not mistake the all-files-added change for imported history.
 
 **Identity:** `user.name`/`user.email` apply only to future commits. Set them before the first real
 change, or fix an existing commit with `jj metaedit --update-author -r <rev>`.
@@ -475,12 +473,13 @@ jj bookmark track <name>@<remote>
 jj bookmark untrack <name>@<remote>
 ```
 
-`set` and `move` refuse backward/sideways moves without `-B`/`--allow-backwards`. Resolving a
-*conflicted* bookmark is the exception: `jj bookmark set name -r <rev>` accepts any side.
+`set` and `move` move a bookmark backwards or sideways without refusing, and print
+`Warning: Moving bookmarks backwards or sideways: <name>`. Treat that warning as a wrong target unless
+the move was meant. `-B`/`--allow-backwards` is a deprecated no-op. `jj bookmark set name -r <rev>`
+also resolves a *conflicted* bookmark to any side.
 
 Move a bookmark with `set` or `move`. Never delete and re-create it to move it: the delete queues a
-remote deletion, and the re-create skips the backward/sideways check. Use `delete` only to remove
-the bookmark for good.
+remote deletion. Use `delete` only to remove the bookmark for good.
 
 Typical flow: work on a stack, `jj bookmark set mybranch -r @-`, push.
 
@@ -1245,8 +1244,10 @@ revsets to parsing text: `conflicts()`, `@ & empty()`, `mine() & description(exa
   private-commits = "description('wip:*') | description('private:*')"
   ```
 
-  Descendants of private commits cannot be pushed either. Commits already on the remote and
-  immutable commits are excluded from the private set.
+  Descendants of private commits cannot be pushed either. The checks cover every commit the push
+  sends, immutable ones included; commits already on the remote are skipped.
+- **Confirmation:** `git.confirm-before-push` is `never` (default), `always` or `on-multiple`.
+  Without a terminal the prompt reads `n` and the push aborts with nothing changed.
 - **Divergent bookmarks:** after `jj git fetch`, a bookmark moved both locally and remotely shows as
   conflicted (`name??`). Resolve with `jj bookmark set name -r <rev>`.
 
@@ -1390,7 +1391,7 @@ jj run -r 'trunk()..@' -j 4 -- cargo fmt                      # deliberately for
 ```
 
 Each process gets `JJ_CHANGE_ID`, `JJ_COMMIT_ID` and `JJ_WORKSPACE_ROOT`. Rewrites apply atomically
-after the run; a failed command's changes are not saved by default. `--ignore-errors` continues and
+after the run; a failed command's changes are not saved unless `--keep-changes` is given. `--ignore-errors` continues and
 makes the overall command succeed, so never use it when a failure must fail CI.
 
 ## Bisecting
@@ -1416,7 +1417,8 @@ Several working directories backed by one repo, each with its **own `@`**, so ag
 different revisions in parallel.
 
 ```bash
-jj workspace add ../feature-b
+jj workspace add ../feature-b             # @ on heads(::@ & immutable()), e.g. trunk
+jj workspace add -r @- ../feature-c       # @ on top of the current change
 jj workspace add --name build ../wc2 -r <rev>
 jj workspace add --no-colocate ../wc3    # no Git worktree
 jj workspace list

@@ -5,7 +5,7 @@ description: Essentials for driving Jujutsu (jj) version control non-interactive
 
 # Jujutsu (jj) essentials
 
-Condensed from `references/jj-reference.md` (jj v0.47.1), the full reference. Read it for: revsets,
+Condensed from `references/jj-reference.md` (jj v0.48.0), the full reference. Read it for: revsets,
 change-vs-commit IDs, `GIT_DIR`/work-tree env for colocated repos, reftable migration, anonymous
 branches, history reorganising (`squash --into`, `absorb`, split), conflict resolution, tags,
 stacked PRs, keeping a PR current with main.
@@ -57,7 +57,8 @@ divergent change.
   between file writes. Read files directly when that answers the question.
 - History/operation reads (`log`, `show <committed-rev>`, `op log`, `evolog`, `bookmark list`): pass
   `--ignore-working-copy`. Output reflects the last snapshot. Never use it with `st` or `diff` of
-  `@` (hides unsaved edits) or with mutating commands (leaves the working copy stale).
+  `@` (hides unsaved edits) or with mutating commands: it leaves the working copy stale, and in a
+  colocated repo it skips the export, so git refs and `HEAD` lag until the next snapshot.
 - Never issue jj commands in parallel tool calls. One snapshotting command at a time per checkout
   (without `jj workspace add` there is one checkout).
 - Subagents in this checkout run jj only with `--ignore-working-copy`; the parent snapshots.
@@ -98,8 +99,8 @@ jj git clone <url> [dir]        # colocated by default
 jj bookmark track main@origin   # remote bookmarks are imported but not auto-tracked
 ```
 
-With `reftable` ref format, `jj git init` reports success but imports nothing (`jj st` shows every
-file added). Check `git rev-parse --show-ref-format`; if needed run
+jj cannot read a git repo with `reftable` ref storage: `jj git init` fails with "unsupported storage
+backend, such as reftable". Check `git rev-parse --show-ref-format`; run
 `git refs migrate --ref-format=files` first.
 
 ## Everyday commands
@@ -142,11 +143,12 @@ jj bookmark track <name>@<remote>
 jj bookmark delete <name>            # pushed as a remote deletion
 ```
 
-`set`/`move` refuse backward/sideways moves without `-B`/`--allow-backwards`.
+`set`/`move` move a bookmark backwards or sideways without refusing; they print
+`Warning: Moving bookmarks backwards or sideways: <name>`. Treat that warning as a wrong target
+unless the move was meant. `-B`/`--allow-backwards` is a deprecated no-op; leave it out.
 
 Move a bookmark with `jj bookmark set` (or `move`). Never delete and re-create it to move it: the
-delete queues a remote deletion, and the re-create skips the backward/sideways check. Use `delete`
-only to remove the bookmark for good.
+delete queues a remote deletion. Use `delete` only to remove the bookmark for good.
 
 ### Bookmark divergence (`name@git`, `name@origin`)
 
@@ -164,7 +166,7 @@ Fix: pick the intended target and point every position at it.
 
 ```bash
 jj bookmark list <name>
-jj bookmark set <name> -r <intended> [-B]
+jj bookmark set <name> -r <intended>
 jj git fetch                  # reconcile a conflicted @origin first
 jj git push -b <name>
 ```
@@ -206,7 +208,9 @@ jj bookmark delete my-feature
 jj git push --deleted
 ```
 
-`jj git push` refuses commits with no description, with conflicts, or marked private.
+`jj git push` refuses to send a commit with no description, with conflicts, or marked private,
+immutable commits included. `git.confirm-before-push` (`never`, the default; `always`;
+`on-multiple`) can make it prompt; without a terminal the prompt reads `n` and the push aborts.
 
 ## Pre-commit / pre-push checks
 
