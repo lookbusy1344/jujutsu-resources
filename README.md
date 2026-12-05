@@ -34,6 +34,12 @@ https://github.com/hewigovens/jayjay
 
 https://jayjay.hewig.dev
 
+### Triad 3-way merge and 2-way diff tool (jj-aware)
+
+Written in Rust and GPUI, this is a jj-aware merge and diff tool. It supports jj and git without external dependencies:
+
+https://github.com/lookbusy1344/triad-merge
+
 ### VsCode plugin
 
 https://marketplace.visualstudio.com/items?itemName=jjx.jjx
@@ -69,7 +75,8 @@ jj config lives in `~/.config/jj/config.toml`, here's an example file to help yo
 
 A bash script that checks a jj repo for damage, trims the op log to the last few weeks (21 days by default), and runs `jj util gc`. It asks before changing anything, and `--dry-run` shows what it would do. Run it from anywhere inside the repo:
 
-[scripts/jj_tidy.sh](scripts/jj_tidy.sh)
+- Bash [scripts/jj_tidy.sh](scripts/jj_tidy.sh)
+- Powershell [scripts/jj_tidy.ps1](scripts/jj_tidy.ps1)
 
 ### User level Claude / Codex comment:
 
@@ -93,7 +100,7 @@ https://github.com/lookbusy1344/RecordValueAnalyser
 
 #### Rust example
 
-https://github.com/lookbusy1344/HashRust
+https://github.com/lookbusy1344/triad-merge
 
 #### Go/mixed example
 
