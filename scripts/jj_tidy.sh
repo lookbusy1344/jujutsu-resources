@@ -7,15 +7,16 @@
 # N + MAX_PRUNE_DEFER_DAYS days. Changes
 # are confirmed unless --yes is supplied. The working copy is snapshotted to
 # report uncommitted changes in @, including under --dry-run, and again before
-# the first change. Git
-# progress output is suppressed. --info reports the op log and object store
-# without changing anything.
+# the first change. Operation views load one jj process per operation. They
+# are checked before confirmed maintenance and in read-only --check mode.
+# Git progress output is suppressed. --info reports operation and object counts.
 
 set -uo pipefail
 
 MIN_LOOSE_COUNT=50
 DEFAULT_OP_KEEP_DAYS=21
 MIN_OP_KEEP_DAYS=14
+MAX_OP_KEEP_DAYS=36500
 OP_PRUNE_GRACE_DAYS=2
 MIN_PRUNE_PERCENT=5
 PERCENT_SCALE=100
@@ -27,6 +28,8 @@ EXIT_DAMAGED=3
 EXIT_BUSY=4
 EXIT_MAINTENANCE=5
 FIND_EXPIRED_NON_MONOTONIC=2
+PGREP_NO_MATCH=1
+LSOF_SOME_FAILED=1
 MULTIPLE_OP_HEADS_ERROR='resolved to more than one operation'
 NOT_COLOCATED='not counted (not colocated)'
 SNAPSHOT_OP_DESCRIPTION='snapshot working copy'
@@ -41,16 +44,19 @@ assume_yes=0
 dry_run=0
 gc_requested=0
 info=0
+check=0
 op_keep_days=$DEFAULT_OP_KEEP_DAYS
 
 usage() {
-  printf 'Usage: %s [-y | --yes] [--dry-run] [--gc] [--info] [--keep-days N]\n' "${0##*/}"
+  printf 'Usage: %s [-y | --yes] [--dry-run] [--gc] [--info | --check] [--keep-days N]\n' "${0##*/}"
   printf '  -y, --yes      answer yes to every prompt\n'
-  printf '  --dry-run      check and show the proposed work without changing the repo\n'
+  printf '  --dry-run      preview maintenance and skip historical view validation\n'
   printf '  --gc           offer GC whatever the loose-object count\n'
-  printf '  --info         report operations and objects, then exit without changes\n'
-  printf '  --keep-days N  retain at least N days of op log (default %d, minimum %d);\n' \
-    "$DEFAULT_OP_KEEP_DAYS" "$MIN_OP_KEEP_DAYS"
+  printf '  --info         report operation and object counts without an integrity scan\n'
+  printf '  --check        check operation records, views, and the colocated Git store\n'
+  printf '                 without snapshotting or running maintenance\n'
+  printf '  --keep-days N  retain at least N days of op log (default %d, %d to %d);\n' \
+    "$DEFAULT_OP_KEEP_DAYS" "$MIN_OP_KEEP_DAYS" "$MAX_OP_KEEP_DAYS"
   printf '                 prune only once an operation is %d days older than that,\n' \
     "$OP_PRUNE_GRACE_DAYS"
   printf '                 and %d%% of the log has expired or one is %d days older\n' \
@@ -79,8 +85,10 @@ die() {
 
 set_keep_days() {
   local value=${1-}
-  if [[ ! "$value" =~ ^[0-9]+$ ]] || (( 10#$value < MIN_OP_KEEP_DAYS )); then
-    error "--keep-days needs a whole number of days, at least $MIN_OP_KEEP_DAYS, got '$value'"
+  # The length check keeps 10#$value inside 64-bit arithmetic.
+  if [[ ! "$value" =~ ^[0-9]{1,${#MAX_OP_KEEP_DAYS}}$ ]] ||
+    (( 10#$value < MIN_OP_KEEP_DAYS || 10#$value > MAX_OP_KEEP_DAYS )); then
+    error "--keep-days needs a whole number of days from $MIN_OP_KEEP_DAYS to $MAX_OP_KEEP_DAYS, got '$value'"
     usage >&2
     exit "$EXIT_USAGE"
   fi
@@ -93,6 +101,7 @@ while (( $# )); do
     --dry-run)     dry_run=1 ;;
     --gc)          gc_requested=1 ;;
     --info)        info=1 ;;
+    --check)       check=1 ;;
     --keep-days)   set_keep_days "${2-}"; shift ;;
     --keep-days=*) set_keep_days "${1#*=}" ;;
     -h|--help)     usage; exit 0 ;;
@@ -100,6 +109,10 @@ while (( $# )); do
   esac
   shift
 done
+
+if (( check && info )); then
+  die "$EXIT_USAGE" "Choose either --check or --info."
+fi
 
 # Ask a y/n question; succeeds on yes. --yes succeeds without prompting. No input is no.
 confirm() {
@@ -123,11 +136,24 @@ count_rows() {
 }
 
 # Prints "<op id>\t<start epoch seconds>" per operation, newest first. Walks
-# every operation, so a failure means the op store is damaged. --at-op @
-# refuses to merge multiple operation heads, so the walk is read-only.
+# every operation record, so a failure means the op store is damaged. It does
+# not load views: check_views does. --at-op @ refuses to merge multiple
+# operation heads, so the walk is read-only.
 op_age_rows() {
   jj --at-op @ op log --no-graph --ignore-working-copy \
     -T 'if(!root, id ++ "\t" ++ time.start().format("%s") ++ "\n")'
+}
+
+op_ids() {
+  jj --at-op @ op log --no-graph --ignore-working-copy -T 'if(!root, id ++ "\n")'
+}
+
+# Loads the views of operation IDs from stdin and fails if any are unreadable.
+# Operation templates cannot reach views and `op log --op-diff` diffs every
+# pair, so each view loads in its own jj process, one per CPU at a time.
+check_views() {
+  xargs -n 1 -P "$(getconf _NPROCESSORS_ONLN)" \
+    jj --color never --at-op @ --ignore-working-copy debug object view --op >/dev/null
 }
 
 # find_expired_head CUTOFF TRIGGER : reads op_age_rows on stdin and, when an
@@ -170,6 +196,30 @@ oldest_prunable_start() {
 # Prints jj's short form of operation id $1.
 short_op_id() {
   jj --at-op "$1" op log --limit 1 --no-graph --ignore-working-copy -T 'id.short()'
+}
+
+check_git_store() {
+  git fsck --strict --no-dangling --no-progress && return 0
+  error "git fsck failed: $repo_root"
+  return 1
+}
+
+check_repo() {
+  local ids
+  printf 'Repository: %s\n' "$repo_root"
+  if (( unmerged_ops )); then
+    die "$EXIT_BUSY" "Integrity check incomplete: unmerged concurrent operations."
+  fi
+  ids=$(op_ids) ||
+    die "$EXIT_DAMAGED" "jj operation log failed to load: $repo_root"
+  check_views <<<"$ids" ||
+    die "$EXIT_DAMAGED" "jj operation views failed to load: $repo_root"
+  if (( colocated )); then
+    check_git_store || exit "$EXIT_DAMAGED"
+  else
+    printf 'Git store check skipped (not colocated).\n'
+  fi
+  printf 'Integrity check passed.\n'
 }
 
 # Prints "<loose count> (<loose size> KiB)".
@@ -241,20 +291,60 @@ print_info() {
   fi
 }
 
+busy_check_failure_reported=0
+
+# busy_check_failed MESSAGE : report, once per run, that the process check
+# failed, and succeed so the caller treats the repository as busy.
+busy_check_failed() {
+  (( busy_check_failure_reported )) ||
+    error "$1: treating the repository as busy"
+  busy_check_failure_reported=1
+  return 0
+}
+
 # Succeeds when a jj process has a working directory or an open file inside the
-# repo. jj takes no lock that other jj processes honour, so this is the only way
-# to see a command in flight. It cannot see a command that starts later.
+# repo, or when the processes cannot be inspected. jj takes no lock that other
+# jj processes honour, so this is the only way to see a command in flight. It
+# cannot see a command that starts later. lsof exits 1 both when a listed
+# process has exited since pgrep and when it cannot read one. Refresh the
+# process list before treating any missing PID as gone.
 jj_running_in_repo() {
-  local pids
-  pids=$(pgrep -x jj 2>/dev/null | paste -sd, -)
-  [[ -n "$pids" ]] || return 1
-  lsof -Fn -p "$pids" 2>/dev/null |
-    awk -v root="$repo_root" '
-      /^n/ {
-        path = substr($0, 2)
-        if (path == root || index(path, root "/") == 1) found = 1
+  local pids status listing pid live_pids=
+  pids=$(pgrep -x jj 2>/dev/null)
+  status=$?
+  (( status == PGREP_NO_MATCH )) && return 1
+  (( status == 0 )) || {
+    busy_check_failed "pgrep could not list processes (exit $status)"
+    return
+  }
+  listing=$(lsof -Fn -p "$(paste -sd, - <<<"$pids")" 2>/dev/null)
+  status=$?
+  (( status <= LSOF_SOME_FAILED )) || {
+    busy_check_failed "lsof failed (exit $status)"
+    return
+  }
+  awk -v root="$repo_root" '
+    /^n/ {
+      path = substr($0, 2)
+      if (path == root || index(path, root "/") == 1) found = 1
+    }
+    END { exit !found }' <<<"$listing" && return 0
+  for pid in $pids; do
+    grep -qx "p$pid" <<<"$listing" && continue
+    if [[ -z "$live_pids" ]]; then
+      live_pids=$(pgrep -x jj 2>/dev/null)
+      status=$?
+      (( status == PGREP_NO_MATCH )) && return 1
+      (( status == 0 )) || {
+        busy_check_failed "pgrep could not refresh the process list (exit $status)"
+        return
       }
-      END { exit !found }'
+    fi
+    [[ $'\n'$live_pids$'\n' == *$'\n'"$pid"$'\n'* ]] || continue
+    busy_check_failed "lsof could not read jj process $pid"
+    return
+  done
+  return 1
 }
 
 repo_root=$(jj root --ignore-working-copy 2>/dev/null) ||
@@ -281,9 +371,11 @@ colocated=0
 [[ -d "$repo_root/.git" ]] && colocated=1
 
 (( info )) && { print_info; exit 0; }
+(( check )) && { check_repo; exit 0; }
 
-# jj has no fsck: op_age_rows walks every operation instead. A damaged repo
-# stops the script before the prune and GC delete objects a repair may need.
+# jj has no fsck: op_age_rows walks every operation here, and check_views
+# loads every view once maintenance is confirmed. A damaged repo stops the
+# script before the prune and GC delete objects a repair may need.
 damaged=0
 op_count=unknown
 age_rows=
@@ -303,10 +395,7 @@ fi
 many_loose=1
 loose_summary=$NOT_COLOCATED
 if (( colocated )); then
-  git fsck --strict --no-dangling --no-progress || {
-    error "git fsck failed: $repo_root"
-    damaged=1
-  }
+  check_git_store || damaged=1
   if loose_summary=$(loose_objects); then
     (( ${loose_summary%% *} > MIN_LOOSE_COUNT )) || many_loose=0
   else
@@ -404,7 +493,7 @@ if [[ -n "$expired_head" ]]; then
 fi
 
 if (( dry_run )); then
-  printf 'Dry run: no changes made.\n'
+  printf 'Dry run: no maintenance done.\n'
   exit 0
 fi
 
@@ -434,12 +523,17 @@ jj_running_in_repo &&
 
 jj --quiet util snapshot || die "$EXIT_MAINTENANCE" "jj util snapshot failed: $repo_root"
 
-# The snapshot merged any unmerged operation heads, so the integrity walk
-# skipped above runs now, before GC deletes anything.
-if (( unmerged_ops )) && ! op_age_rows >/dev/null; then
-  die "$EXIT_DAMAGED" "jj operation-log age scan failed: $repo_root" \
-    "Skipping GC: repair this repository first."
+# The snapshot merged any unmerged operation heads, so the operation walk
+# skipped above runs now. The views load here for every repo, before the
+# prune and GC delete anything.
+if (( unmerged_ops )); then
+  op_age_rows >/dev/null ||
+    die "$EXIT_DAMAGED" "jj operation-log age scan failed: $repo_root" \
+      "Skipping GC: repair this repository first."
 fi
+op_ids | check_views ||
+  die "$EXIT_DAMAGED" "jj operation views failed to load: $repo_root" \
+    "Skipping op-log prune and GC: repair this repository first."
 
 # The abandon runs without --ignore-working-copy: the working copy must follow
 # the rewritten current operation, or jj reports it as a sibling of the op log.
